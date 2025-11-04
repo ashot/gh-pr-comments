@@ -1,0 +1,747 @@
+#!/usr/bin/env bash
+
+# GitHub PR Comments CLI Tool
+# A command-line tool for managing GitHub PR comments
+# Based on the vim-pr-comments plugin functionality
+
+set -e
+
+# Color codes for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m' # No Color
+
+# Configuration
+SHOW_RESOLVED=false
+MAX_COMMENT_LENGTH=300
+VERBOSE=false
+
+# Variables
+PR_NUMBER=""
+REPO_INFO=""
+
+# Print functions
+print_error() {
+    echo -e "${RED}Error: $1${NC}" >&2
+}
+
+print_success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+print_info() {
+    echo -e "${BLUE}ℹ $1${NC}"
+}
+
+print_warning() {
+    echo -e "${YELLOW}⚠ $1${NC}"
+}
+
+# Get current branch
+get_current_branch() {
+    git branch --show-current 2>/dev/null || echo ""
+}
+
+# Get PR number for branch
+get_pr_number() {
+    local branch="$1"
+    local pr_number
+    
+    # Try multiple methods to find the PR
+    # Method 1: Search by head branch name
+    pr_number=$(gh pr list --search "head:${branch}" --json number --jq ".[0].number" 2>/dev/null || echo "")
+    
+    # Method 2: If that fails, try using gh pr status for current branch
+    if [[ -z "$pr_number" || "$pr_number" == "null" ]]; then
+        pr_number=$(gh pr status --json currentBranch --jq ".currentBranch.number" 2>/dev/null || echo "")
+    fi
+    
+    # Method 3: Try to get PR for current branch directly
+    if [[ -z "$pr_number" || "$pr_number" == "null" ]]; then
+        pr_number=$(gh pr view --json number --jq ".number" 2>/dev/null || echo "")
+    fi
+    
+    echo "$pr_number"
+}
+
+# Get repository info
+get_repo_info() {
+    gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo ""
+}
+
+# Fetch PR comments
+fetch_pr_comments() {
+    local pr_number="$1"
+    local repo_info="$2"
+
+    # Fetch inline review comments via REST API with pagination
+    local review_comments=$(gh api "repos/${repo_info}/pulls/${pr_number}/comments" --paginate 2>/dev/null | jq -s 'add' || echo "[]")
+
+    # Fetch general issue comments via REST API
+    local issue_comments=$(gh api "repos/${repo_info}/issues/${pr_number}/comments" --paginate 2>/dev/null | jq -s 'add' || echo "[]")
+
+    # Fetch reviews via REST API (for review-level comments)
+    local reviews=$(gh api "repos/${repo_info}/pulls/${pr_number}/reviews" --paginate 2>/dev/null | jq -s 'add' || echo "[]")
+
+    # Fetch thread data via GraphQL for resolved status and replies
+    local owner="${repo_info%%/*}"
+    local repo="${repo_info##*/}"
+
+    local query="query { repository(owner:\"${owner}\", name:\"${repo}\") { pullRequest(number:${pr_number}) { reviewThreads(first:100) { nodes { id isResolved comments(first:50) { nodes { id databaseId body author { login } createdAt } } } } } } }"
+
+    local thread_data=$(gh api graphql --field query="${query}" 2>/dev/null || echo "{}")
+
+    # Combine the data
+    echo "$review_comments" | jq --argjson threads "$thread_data" --argjson issue_comments "$issue_comments" --argjson reviews "$reviews" '
+        . as $review_comments |
+        ($threads.data.repository.pullRequest.reviewThreads.nodes // []) as $threads |
+
+        # Build maps
+        ($threads | map(
+            if (.comments.nodes | length) > 0 then
+                {
+                    key: (.comments.nodes[0].databaseId | tostring),
+                    value: {
+                        isResolved: .isResolved,
+                        replies: (.comments.nodes[1:] | map({
+                            author: (.author.login // "Unknown"),
+                            body: .body,
+                            created_at: .createdAt
+                        }))
+                    }
+                }
+            else empty end
+        ) | from_entries) as $thread_map |
+
+        # Get reply IDs to filter out
+        ($threads | map(.comments.nodes[1:][].databaseId) | map(tostring)) as $reply_ids |
+
+        # Filter and enhance review comments
+        ($review_comments | map(
+            select(.id | tostring | IN($reply_ids[]) | not) |
+            . + ($thread_map[.id | tostring] // {isResolved: false, replies: []}) + {comment_type: "review"}
+        )) as $processed_review_comments |
+
+        # Mark issue comments with type
+        ($issue_comments | map(. + {comment_type: "general", isResolved: false, replies: []})) as $processed_issue_comments |
+
+        # Extract review-level comments (reviews with body text)
+        ($reviews | map(
+            select(.body != null and .body != "") |
+            {
+                id: .id,
+                user: .user,
+                body: .body,
+                created_at: .submitted_at,
+                html_url: .html_url,
+                comment_type: "review_general",
+                isResolved: false,
+                replies: []
+            }
+        )) as $review_level_comments |
+
+        # Merge all types and sort by creation date
+        ($processed_review_comments + $processed_issue_comments + $review_level_comments) | sort_by(.created_at)
+    '
+}
+
+# Format comment for display
+format_comment() {
+    local comment="$1"
+    local index="$2"
+    local show_full="$3"
+
+    local author=$(echo "$comment" | jq -r '.user.login // "Unknown"')
+    local body=$(echo "$comment" | jq -r '.body // ""')
+    local comment_type=$(echo "$comment" | jq -r '.comment_type // "review"')
+    local path=$(echo "$comment" | jq -r '.path // ""')
+    local line=$(echo "$comment" | jq -r '.line // .original_line // .start_line // 1')
+    local is_resolved=$(echo "$comment" | jq -r '.isResolved // false')
+    local replies=$(echo "$comment" | jq -c '.replies // []')
+    local reply_count=$(echo "$replies" | jq 'length')
+
+    # Clean up body text (but don't truncate)
+    body=$(echo "$body" | sed 's/```suggestion.*```/[suggestion]/g' | sed 's/```.*```/[code]/g' | tr '\n' ' ' | sed 's/  */ /g')
+
+    # Build output
+    local status=""
+    if [[ "$is_resolved" == "true" ]]; then
+        status="${GREEN}[RESOLVED]${NC} "
+    fi
+
+    # Display differently based on comment type
+    if [[ "$comment_type" == "general" ]]; then
+        echo -e "${BOLD}[$index]${NC} ${status}${CYAN}${author}${NC} ${DIM}(general comment)${NC}"
+    elif [[ "$comment_type" == "review_general" ]]; then
+        echo -e "${BOLD}[$index]${NC} ${status}${CYAN}${author}${NC} ${DIM}(review comment)${NC}"
+    else
+        echo -e "${BOLD}[$index]${NC} ${status}${CYAN}${author}${NC} on ${path}:${line}"
+    fi
+    echo -e "  ${body}"
+
+    # Show all replies inline - simple and clean (no truncation)
+    if [[ $reply_count -gt 0 ]]; then
+        echo "$replies" | jq -c '.[]' | while IFS= read -r reply; do
+            local reply_author=$(echo "$reply" | jq -r '.author // "Unknown"')
+            local reply_body=$(echo "$reply" | jq -r '.body // ""' | sed 's/```suggestion.*```/[suggestion]/g' | sed 's/```.*```/[code]/g' | tr '\n' ' ' | sed 's/  */ /g')
+
+            echo -e "    ${CYAN}${reply_author}${NC}: ${reply_body}"
+        done
+    fi
+}
+
+# List all comments
+list_comments() {
+    local pr_number="$1"
+    local show_resolved="$2"
+    
+    print_info "Fetching comments for PR #${pr_number}..."
+    
+    local comments=$(fetch_pr_comments "$pr_number" "$REPO_INFO")
+    local total_count=$(echo "$comments" | jq 'length')
+    
+    if [[ $total_count -eq 0 ]]; then
+        print_warning "No comments found in PR #${pr_number}"
+        return
+    fi
+    
+    local index=1
+    local shown_count=0
+    local resolved_count=0
+    
+    # Process comments without subshell to preserve variable values
+    while IFS= read -r comment; do
+        local is_resolved=$(echo "$comment" | jq -r '.isResolved // false')
+        
+        if [[ "$is_resolved" == "true" ]]; then
+            ((resolved_count++)) || true
+            if [[ "$show_resolved" != "true" ]]; then
+                ((index++)) || true
+                continue
+            fi
+        fi
+        
+        format_comment "$comment" "$index" "false"
+        echo
+        ((shown_count++)) || true
+        ((index++)) || true
+    done < <(echo "$comments" | jq -c '.[]')
+    
+    # Summary
+    if [[ $resolved_count -gt 0 && "$show_resolved" != "true" ]]; then
+        print_info "$resolved_count resolved comments hidden (use --all to show)"
+    fi
+}
+
+# Show detailed comment
+show_comment_detail() {
+    local pr_number="$1"
+    local comment_index="$2"
+
+    local comments=$(fetch_pr_comments "$pr_number" "$REPO_INFO")
+    local comment=$(echo "$comments" | jq ".[$((comment_index-1))]")
+
+    if [[ "$comment" == "null" ]]; then
+        print_error "Comment #${comment_index} not found"
+        return 1
+    fi
+
+    local author=$(echo "$comment" | jq -r '.user.login // "Unknown"')
+    local body=$(echo "$comment" | jq -r '.body // ""')
+    local comment_type=$(echo "$comment" | jq -r '.comment_type // "review"')
+    local path=$(echo "$comment" | jq -r '.path // ""')
+    local line=$(echo "$comment" | jq -r '.line // .original_line // .start_line // 1')
+    local url=$(echo "$comment" | jq -r '.html_url // ""')
+    local created_at=$(echo "$comment" | jq -r '.created_at // ""')
+    local is_resolved=$(echo "$comment" | jq -r '.isResolved // false')
+    local replies=$(echo "$comment" | jq '.replies // []')
+
+    echo -e "${BOLD}Comment Details${NC}"
+    echo "================"
+    echo
+    echo -e "${CYAN}Author:${NC} $author"
+
+    if [[ "$comment_type" == "general" ]]; then
+        echo -e "${CYAN}Type:${NC} General PR comment"
+    elif [[ "$comment_type" == "review_general" ]]; then
+        echo -e "${CYAN}Type:${NC} Review comment"
+    else
+        echo -e "${CYAN}File:${NC} $path:$line"
+    fi
+
+    echo -e "${CYAN}Created:${NC} $created_at"
+    echo -e "${CYAN}URL:${NC} $url"
+
+    if [[ "$is_resolved" == "true" ]]; then
+        echo -e "${CYAN}Status:${NC} ${GREEN}RESOLVED${NC}"
+    else
+        echo -e "${CYAN}Status:${NC} ${YELLOW}OPEN${NC}"
+    fi
+
+    echo
+    echo -e "${BOLD}Comment:${NC}"
+    echo "$body"
+
+    # Show all replies with formatting
+    local reply_count=$(echo "$replies" | jq 'length')
+    if [[ $reply_count -gt 0 ]]; then
+        echo
+        echo -e "${BOLD}Thread Replies (${reply_count}):${NC}"
+        echo -e "${DIM}────────────────────────────────${NC}"
+
+        local i=1
+        echo "$replies" | jq -c '.[]' | while IFS= read -r reply; do
+            local reply_author=$(echo "$reply" | jq -r '.author // "Unknown"')
+            local reply_body=$(echo "$reply" | jq -r '.body // ""')
+            local reply_date=$(echo "$reply" | jq -r '.created_at // ""')
+
+            echo
+            echo -e "  ${DIM}Reply #${i}${NC}"
+            echo -e "  ${CYAN}Author:${NC} $reply_author"
+            echo -e "  ${CYAN}Date:${NC} $reply_date"
+            echo -e "  ${CYAN}Message:${NC}"
+            echo "$reply_body" | sed 's/^/    /'
+            ((i++)) || true
+        done
+    fi
+}
+
+# Reply to a comment
+reply_to_comment() {
+    local pr_number="$1"
+    local comment_index="$2"
+    local reply_text="$3"
+
+    local comments=$(fetch_pr_comments "$pr_number" "$REPO_INFO")
+    local comment=$(echo "$comments" | jq ".[$((comment_index-1))]")
+
+    if [[ "$comment" == "null" ]]; then
+        print_error "Comment #${comment_index} not found"
+        return 1
+    fi
+
+    local comment_id=$(echo "$comment" | jq -r '.id')
+    local comment_type=$(echo "$comment" | jq -r '.comment_type // "review"')
+    local path=$(echo "$comment" | jq -r '.path')
+    local line=$(echo "$comment" | jq -r '.line // .original_line // 1')
+
+    print_info "Posting reply to comment #${comment_index}..."
+
+    # Handle general comments and review-level comments differently
+    if [[ "$comment_type" == "general" || "$comment_type" == "review_general" ]]; then
+        # For general and review-level comments, post a new issue comment
+        local result=$(gh api -X POST "repos/${REPO_INFO}/issues/${pr_number}/comments" \
+            --field body="${reply_text}" 2>&1)
+    else
+        # Try to reply directly to the review comment
+        local result=$(gh api -X POST "repos/${REPO_INFO}/pulls/${pr_number}/comments/${comment_id}/replies" \
+            --field body="${reply_text}" 2>&1) || {
+            # If that fails, create a review with the reply
+            result=$(gh api -X POST "repos/${REPO_INFO}/pulls/${pr_number}/reviews" \
+                --field body="Replying to review comment" \
+                --field event="COMMENT" \
+                --field comments[][path]="${path}" \
+                --field comments[][line]="${line}" \
+                --field comments[][body]="${reply_text}" 2>&1)
+        }
+    fi
+
+    if [[ $? -eq 0 ]]; then
+        print_success "Reply posted successfully!"
+    else
+        print_error "Failed to post reply: $result"
+        return 1
+    fi
+}
+
+# Resolve a comment
+resolve_comment() {
+    local pr_number="$1"
+    local comment_index="$2"
+
+    local comments=$(fetch_pr_comments "$pr_number" "$REPO_INFO")
+    local comment=$(echo "$comments" | jq ".[$((comment_index-1))]")
+
+    if [[ "$comment" == "null" ]]; then
+        print_error "Comment #${comment_index} not found"
+        return 1
+    fi
+
+    local comment_id=$(echo "$comment" | jq -r '.id')
+    local comment_type=$(echo "$comment" | jq -r '.comment_type // "review"')
+    local is_resolved=$(echo "$comment" | jq -r '.isResolved // false')
+
+    if [[ "$comment_type" == "general" || "$comment_type" == "review_general" ]]; then
+        print_error "Cannot resolve general PR comments or review-level comments (only inline review comments can be resolved)"
+        return 1
+    fi
+
+    if [[ "$is_resolved" == "true" ]]; then
+        print_warning "Comment is already resolved"
+        return 0
+    fi
+    
+    print_info "Resolving comment #${comment_index}..."
+    
+    # Get thread ID via GraphQL
+    local owner="${REPO_INFO%%/*}"
+    local repo="${REPO_INFO##*/}"
+    
+    local query="query { repository(owner:\"${owner}\", name:\"${repo}\") { pullRequest(number:${pr_number}) { reviewThreads(first:100) { nodes { id isResolved comments(first:100) { nodes { databaseId } } } } } } }"
+    
+    local thread_data=$(gh api graphql --field query="${query}" 2>/dev/null)
+    
+    # Find thread ID
+    local thread_id=$(echo "$thread_data" | jq -r --arg id "$comment_id" '
+        .data.repository.pullRequest.reviewThreads.nodes[] |
+        select(.comments.nodes[].databaseId == ($id | tonumber)) |
+        .id' | head -n1)
+    
+    if [[ -z "$thread_id" || "$thread_id" == "null" ]]; then
+        print_error "Could not find thread for this comment"
+        return 1
+    fi
+    
+    # Resolve the thread
+    local mutation='mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } } }'
+    local result=$(gh api graphql --field query="${mutation}" --field threadId="${thread_id}" 2>&1)
+    
+    if [[ $? -eq 0 ]]; then
+        print_success "Comment resolved successfully!"
+    else
+        print_error "Failed to resolve comment. You may not have permission."
+        return 1
+    fi
+}
+
+# Unresolve a comment
+unresolve_comment() {
+    local pr_number="$1"
+    local comment_index="$2"
+
+    local comments=$(fetch_pr_comments "$pr_number" "$REPO_INFO")
+    local comment=$(echo "$comments" | jq ".[$((comment_index-1))]")
+
+    if [[ "$comment" == "null" ]]; then
+        print_error "Comment #${comment_index} not found"
+        return 1
+    fi
+
+    local comment_id=$(echo "$comment" | jq -r '.id')
+    local comment_type=$(echo "$comment" | jq -r '.comment_type // "review"')
+    local is_resolved=$(echo "$comment" | jq -r '.isResolved // false')
+
+    if [[ "$comment_type" == "general" || "$comment_type" == "review_general" ]]; then
+        print_error "Cannot unresolve general PR comments or review-level comments (only inline review comments can be resolved/unresolved)"
+        return 1
+    fi
+
+    if [[ "$is_resolved" != "true" ]]; then
+        print_warning "Comment is already unresolved"
+        return 0
+    fi
+    
+    print_info "Unresolving comment #${comment_index}..."
+    
+    # Get thread ID via GraphQL
+    local owner="${REPO_INFO%%/*}"
+    local repo="${REPO_INFO##*/}"
+    
+    local query="query { repository(owner:\"${owner}\", name:\"${repo}\") { pullRequest(number:${pr_number}) { reviewThreads(first:100) { nodes { id isResolved comments(first:100) { nodes { databaseId } } } } } } }"
+    
+    local thread_data=$(gh api graphql --field query="${query}" 2>/dev/null)
+    
+    # Find thread ID
+    local thread_id=$(echo "$thread_data" | jq -r --arg id "$comment_id" '
+        .data.repository.pullRequest.reviewThreads.nodes[] |
+        select(.comments.nodes[].databaseId == ($id | tonumber)) |
+        .id' | head -n1)
+    
+    if [[ -z "$thread_id" || "$thread_id" == "null" ]]; then
+        print_error "Could not find thread for this comment"
+        return 1
+    fi
+    
+    # Unresolve the thread
+    local mutation='mutation($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } } }'
+    local result=$(gh api graphql --field query="${mutation}" --field threadId="${thread_id}" 2>&1)
+    
+    if [[ $? -eq 0 ]]; then
+        print_success "Comment unresolved successfully!"
+    else
+        print_error "Failed to unresolve comment. You may not have permission."
+        return 1
+    fi
+}
+
+# Show usage
+show_usage() {
+    cat << EOF
+GitHub PR Comments CLI Tool
+
+USAGE:
+    gh-pr-comments [OPTIONS] COMMAND [ARGS]
+
+COMMANDS:
+    list [PR]           List all comments in a PR (defaults to current branch's PR)
+    show [PR] INDEX     Show detailed view of a specific comment
+    reply [PR] INDEX    Reply to a comment (interactive)
+    resolve [PR] INDEX  Mark a comment as resolved
+    unresolve [PR] INDEX Mark a comment as unresolved
+    help                Show this help message
+
+OPTIONS:
+    -a, --all           Show all comments including resolved ones
+    -v, --verbose       Enable verbose output
+    -h, --help          Show this help message
+
+EXAMPLES:
+    gh-pr-comments list                    # List comments in current PR
+    gh-pr-comments list 42                 # List comments in PR #42
+    gh-pr-comments list --all              # List all comments including resolved
+    gh-pr-comments show 42 3               # Show details of comment #3 in PR #42
+    gh-pr-comments reply 42 3              # Reply to comment #3 in PR #42
+    gh-pr-comments resolve 42 3            # Resolve comment #3 in PR #42
+
+NOTES:
+    - Requires 'gh' CLI tool to be installed and authenticated
+    - Must be run from within a git repository
+    - Comment indices are shown in square brackets [1], [2], etc.
+
+EOF
+}
+
+# Parse command line arguments
+parse_args() {
+    # First pass: parse options
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|--all)
+                SHOW_RESOLVED=true
+                shift
+                ;;
+            -v|--verbose)
+                VERBOSE=true
+                shift
+                ;;
+            -h|--help)
+                show_usage
+                exit 0
+                ;;
+            -*)
+                print_error "Unknown option: $1"
+                show_usage
+                exit 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    
+    # Second pass: parse command
+    if [[ $# -gt 0 ]]; then
+        case "$1" in
+            list|show|reply|resolve|unresolve|help)
+                COMMAND="$1"
+                shift
+                ;;
+            *)
+                COMMAND="list"
+                ;;
+        esac
+    else
+        COMMAND="list"
+    fi
+    
+    # Remaining arguments
+    ARGS=("$@")
+}
+
+# Main function
+main() {
+    # Check dependencies
+    if ! command -v gh &> /dev/null; then
+        print_error "GitHub CLI (gh) is not installed. Please install it first."
+        echo "Visit: https://cli.github.com/"
+        exit 1
+    fi
+    
+    if ! command -v git &> /dev/null; then
+        print_error "Git is not installed."
+        exit 1
+    fi
+    
+    if ! command -v jq &> /dev/null; then
+        print_error "jq is not installed. Please install it first."
+        exit 1
+    fi
+    
+    # Check if in a git repository
+    if ! git rev-parse --git-dir &> /dev/null; then
+        print_error "Not in a git repository"
+        exit 1
+    fi
+    
+    # Get repository info
+    REPO_INFO=$(get_repo_info)
+    if [[ -z "$REPO_INFO" ]]; then
+        print_error "Failed to get repository information"
+        exit 1
+    fi
+    
+    # Parse arguments
+    parse_args "$@"
+    
+    # Default command
+    if [[ -z "$COMMAND" ]]; then
+        COMMAND="list"
+    fi
+    
+    # Handle commands
+    case "$COMMAND" in
+        list)
+            # Determine PR number
+            if [[ ${#ARGS[@]} -gt 0 && "${ARGS[0]}" =~ ^[0-9]+$ ]]; then
+                PR_NUMBER="${ARGS[0]}"
+            else
+                local branch=$(get_current_branch)
+                if [[ -z "$branch" ]]; then
+                    print_error "Could not determine current branch"
+                    exit 1
+                fi
+                PR_NUMBER=$(get_pr_number "$branch")
+                if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+                    print_error "No PR found for branch: $branch"
+                    echo "Try: gh pr list --search \"head:${branch}\""
+                    exit 1
+                fi
+            fi
+            list_comments "$PR_NUMBER" "$SHOW_RESOLVED"
+            ;;
+            
+        show)
+            # Parse PR number and comment index
+            if [[ ${#ARGS[@]} -eq 2 ]]; then
+                PR_NUMBER="${ARGS[0]}"
+                COMMENT_INDEX="${ARGS[1]}"
+            elif [[ ${#ARGS[@]} -eq 1 ]]; then
+                # Assume current PR
+                local branch=$(get_current_branch)
+                PR_NUMBER=$(get_pr_number "$branch")
+                COMMENT_INDEX="${ARGS[0]}"
+            else
+                print_error "Usage: gh-pr-comments show [PR] INDEX"
+                exit 1
+            fi
+            
+            if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+                print_error "Could not determine PR number"
+                exit 1
+            fi
+            
+            show_comment_detail "$PR_NUMBER" "$COMMENT_INDEX"
+            ;;
+            
+        reply)
+            # Parse PR number and comment index
+            if [[ ${#ARGS[@]} -ge 2 ]]; then
+                PR_NUMBER="${ARGS[0]}"
+                COMMENT_INDEX="${ARGS[1]}"
+                if [[ ${#ARGS[@]} -gt 2 ]]; then
+                    # Reply text provided as argument
+                    REPLY_TEXT="${ARGS[*]:2}"
+                fi
+            elif [[ ${#ARGS[@]} -eq 1 ]]; then
+                # Assume current PR
+                local branch=$(get_current_branch)
+                PR_NUMBER=$(get_pr_number "$branch")
+                COMMENT_INDEX="${ARGS[0]}"
+            else
+                print_error "Usage: gh-pr-comments reply [PR] INDEX [TEXT]"
+                exit 1
+            fi
+            
+            if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+                print_error "Could not determine PR number"
+                exit 1
+            fi
+            
+            # Get reply text if not provided
+            if [[ -z "$REPLY_TEXT" ]]; then
+                echo -n "Enter reply text: "
+                read -r REPLY_TEXT
+                if [[ -z "$REPLY_TEXT" ]]; then
+                    print_warning "Reply cancelled"
+                    exit 0
+                fi
+            fi
+            
+            reply_to_comment "$PR_NUMBER" "$COMMENT_INDEX" "$REPLY_TEXT"
+            ;;
+            
+        resolve)
+            # Parse PR number and comment index
+            if [[ ${#ARGS[@]} -eq 2 ]]; then
+                PR_NUMBER="${ARGS[0]}"
+                COMMENT_INDEX="${ARGS[1]}"
+            elif [[ ${#ARGS[@]} -eq 1 ]]; then
+                # Assume current PR
+                local branch=$(get_current_branch)
+                PR_NUMBER=$(get_pr_number "$branch")
+                COMMENT_INDEX="${ARGS[0]}"
+            else
+                print_error "Usage: gh-pr-comments resolve [PR] INDEX"
+                exit 1
+            fi
+            
+            if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+                print_error "Could not determine PR number"
+                exit 1
+            fi
+            
+            resolve_comment "$PR_NUMBER" "$COMMENT_INDEX"
+            ;;
+            
+        unresolve)
+            # Parse PR number and comment index
+            if [[ ${#ARGS[@]} -eq 2 ]]; then
+                PR_NUMBER="${ARGS[0]}"
+                COMMENT_INDEX="${ARGS[1]}"
+            elif [[ ${#ARGS[@]} -eq 1 ]]; then
+                # Assume current PR
+                local branch=$(get_current_branch)
+                PR_NUMBER=$(get_pr_number "$branch")
+                COMMENT_INDEX="${ARGS[0]}"
+            else
+                print_error "Usage: gh-pr-comments unresolve [PR] INDEX"
+                exit 1
+            fi
+            
+            if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then
+                print_error "Could not determine PR number"
+                exit 1
+            fi
+            
+            unresolve_comment "$PR_NUMBER" "$COMMENT_INDEX"
+            ;;
+            
+        help)
+            show_usage
+            ;;
+            
+        *)
+            print_error "Unknown command: $COMMAND"
+            show_usage
+            exit 1
+            ;;
+    esac
+}
+
+# Run main function
+main "$@"
